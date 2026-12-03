@@ -1,0 +1,201 @@
+name: Release Windows & Android
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag without v (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $raw = if ("${{ github.event.inputs.version }}") { "${{ github.event.inputs.version }}" } else { "${{ github.ref_name }}" }
+          $ver = $raw.TrimStart('v')
+          $parts = $ver.Split('.')
+          $buildNum = ([int]$parts[0] * 10000) + ([int]$parts[1] * 100) + [int]$parts[2]
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "build_number=$buildNum" >> $env:GITHUB_OUTPUT
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Rust FFI DLL & MCP CLI
+        working-directory: rust
+        run: cargo build --workspace --release
+
+      - name: Stage Rust binaries for Flutter Windows bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "app\windows\bundle_bins" | Out-Null
+          Copy-Item "rust\target\release\markforge_ffi.dll" "app\windows\bundle_bins\markforge_ffi.dll" -Force
+          Copy-Item "rust\target\release\markforge-mcp.exe" "app\windows\bundle_bins\markforge-mcp.exe" -Force
+
+      - name: Build Flutter Windows release
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build windows --release --build-name=${{ steps.ver.outputs.version }} --build-number=${{ steps.ver.outputs.build_number }}
+
+      - name: Package Windows Installer, Portable ZIP, and MCP CLI
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $relDir = "app\build\windows\x64\runner\Release"
+          Copy-Item "rust\target\release\markforge_ffi.dll" "$relDir\markforge_ffi.dll" -Force
+          Copy-Item "rust\target\release\markforge-mcp.exe" "$relDir\markforge-mcp.exe" -Force
+          Compress-Archive -Path "$relDir\*" -DestinationPath "dist\MarkForge-Portable-$ver-x64.zip" -Force
+          Copy-Item "rust\target\release\markforge-mcp.exe" "dist\markforge-mcp-$ver-x64.exe" -Force
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DMyAppVersion=$ver" "installer\markforge.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: dist/*
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          RAW="${{ github.event.inputs.version }}"
+          if [ -z "$RAW" ]; then RAW="${{ github.ref_name }}"; fi
+          VER="${RAW#v}"
+          IFS='.' read -r MAJ MIN PAT <<< "$VER"
+          BUILD_NUM=$((MAJ * 10000 + MIN * 100 + PAT))
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUM" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: taiki-e/install-action@cargo-ndk
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Build Android native Rust .so libraries
+        working-directory: rust
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../app/android/app/src/main/jniLibs build -p markforge_ffi --release
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Decode Android release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > app/android/app/release.jks
+          fi
+
+      - name: Build signed Android APKs
+        working-directory: app
+        env:
+          MARKFORGE_KEYSTORE_PATH: release.jks
+          MARKFORGE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MARKFORGE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          MARKFORGE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          flutter pub get
+          flutter build apk --release --split-per-abi --build-name=${{ steps.ver.outputs.version }} --build-number=${{ steps.ver.outputs.build_number }}
+          flutter build apk --release --build-name=${{ steps.ver.outputs.version }} --build-number=${{ steps.ver.outputs.build_number }}
+          mkdir -p ../dist
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk ../dist/MarkForge-${{ steps.ver.outputs.version }}-arm64-v8a.apk
+          cp build/app/outputs/flutter-apk/app-release.apk ../dist/MarkForge-${{ steps.ver.outputs.version }}-universal.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-dist
+          path: dist/*
+
+  publish-release:
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          RAW="${{ github.event.inputs.version }}"
+          if [ -z "$RAW" ]; then RAW="${{ github.ref_name }}"; fi
+          VER="${RAW#v}"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Generate latest.json & SHA256SUMS.txt
+        run: |
+          python3 scripts/generate_release_manifest.py \
+            --version "${{ steps.ver.outputs.version }}" \
+            --repo "${{ github.repository }}" \
+            --assets-dir release_assets \
+            --notes "MarkForge ${{ steps.ver.outputs.tag }} — Local-first Document-to-Markdown Converter with Offline Arabic/English OCR, Local AI, MCP Server & Instant Updates"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: MarkForge ${{ steps.ver.outputs.tag }}
+          body: |
+            ## MarkForge ${{ steps.ver.outputs.tag }}
+
+            Local-first Document-to-Markdown converter for **Windows** and **Android** with offline Arabic+English OCR, optional local AI (Ollama / LM Studio / llama.cpp), embedded & stdio **MCP Server**, and instant GitHub auto-updates.
+
+            ### Downloads
+            - **Windows Installer**: `MarkForge-Setup-${{ steps.ver.outputs.version }}-x64.exe`
+            - **Windows Portable**: `MarkForge-Portable-${{ steps.ver.outputs.version }}-x64.zip`
+            - **Windows MCP CLI (`stdio`/HTTP)**: `markforge-mcp-${{ steps.ver.outputs.version }}-x64.exe`
+            - **Android APK (arm64-v8a, recommended)**: `MarkForge-${{ steps.ver.outputs.version }}-arm64-v8a.apk`
+            - **Android APK (universal)**: `MarkForge-${{ steps.ver.outputs.version }}-universal.apk`
+          files: release_assets/*
