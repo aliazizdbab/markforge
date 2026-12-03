@@ -102,13 +102,17 @@ jobs:
       - uses: android-actions/setup-android@v3
 
       - name: Install Android NDK
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+        run: |
+          (yes || true) | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;27.2.12479018"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
-      - uses: taiki-e/install-action@cargo-ndk
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
 
       - uses: Swatinem/rust-cache@v2
         with:
