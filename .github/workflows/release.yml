@@ -99,12 +99,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
-
       - name: Install Android NDK
         run: |
-          (yes || true) | sdkmanager --licenses >/dev/null || true
-          sdkmanager "ndk;27.2.12479018"
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          SDKMGR="$(command -v sdkmanager || find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          (yes || true) | "$SDKMGR" --sdk_root="$SDK_DIR" --licenses >/dev/null || true
+          "$SDKMGR" --sdk_root="$SDK_DIR" "ndk;27.2.12479018"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
